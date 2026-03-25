@@ -3,6 +3,9 @@
 package main
 
 import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"os"
@@ -116,7 +119,7 @@ func TestValidateSecret_Invalid(t *testing.T) {
 }
 
 // ------------------------------------------------------------
-// stripOverlay
+// stripOverlay (supports both TOTPKEYS and ENCRKEYS magics)
 // ------------------------------------------------------------
 
 func buildOverlay(original []byte, keys []TOTPKey) []byte {
@@ -131,10 +134,32 @@ func buildOverlay(original []byte, keys []TOTPKey) []byte {
 	return result
 }
 
+func buildEncryptedOverlay(original []byte, blob []byte) []byte {
+	lenBuf := make([]byte, 4)
+	binary.LittleEndian.PutUint32(lenBuf, uint32(len(blob)))
+	result := make([]byte, 0, len(original)+len(blob)+12)
+	result = append(result, original...)
+	result = append(result, blob...)
+	result = append(result, lenBuf...)
+	result = append(result, encryptedMagic...)
+	return result
+}
+
 func TestStripOverlay_WithOverlay(t *testing.T) {
 	original := []byte("FAKE_EXE_DATA_HERE")
 	keys := []TOTPKey{{Name: "Test", Secret: "JBSWY3DPEHPK3PXP"}}
 	data := buildOverlay(original, keys)
+
+	stripped := stripOverlay(data)
+	if string(stripped) != string(original) {
+		t.Errorf("expected %q, got %q", original, stripped)
+	}
+}
+
+func TestStripOverlay_WithEncryptedOverlay(t *testing.T) {
+	original := []byte("FAKE_EXE_DATA_HERE")
+	blob := []byte("some-encrypted-blob-data")
+	data := buildEncryptedOverlay(original, blob)
 
 	stripped := stripOverlay(data)
 	if string(stripped) != string(original) {
@@ -168,7 +193,68 @@ func TestStripOverlay_EmptyKeys(t *testing.T) {
 }
 
 // ------------------------------------------------------------
-// readKeysFromFile
+// readOverlayBlob
+// ------------------------------------------------------------
+
+func TestReadOverlayBlob_Plaintext(t *testing.T) {
+	keys := []TOTPKey{{Name: "Test", Secret: "JBSWY3DPEHPK3PXP"}}
+	data := buildOverlay([]byte("FAKE_EXE"), keys)
+
+	tmpFile, err := os.CreateTemp("", "totp_test_*.bin")
+	if err != nil {
+		t.Fatalf("create temp: %v", err)
+	}
+	defer os.Remove(tmpFile.Name())
+	tmpFile.Write(data)
+	tmpFile.Close()
+
+	blob, ot := readOverlayBlob(tmpFile.Name())
+	if ot != overlayPlaintext {
+		t.Fatalf("expected overlayPlaintext, got %d", ot)
+	}
+	if blob == nil {
+		t.Fatal("expected blob, got nil")
+	}
+}
+
+func TestReadOverlayBlob_Encrypted(t *testing.T) {
+	encBlob := []byte("encrypted-data-here")
+	data := buildEncryptedOverlay([]byte("FAKE_EXE"), encBlob)
+
+	tmpFile, err := os.CreateTemp("", "totp_test_*.bin")
+	if err != nil {
+		t.Fatalf("create temp: %v", err)
+	}
+	defer os.Remove(tmpFile.Name())
+	tmpFile.Write(data)
+	tmpFile.Close()
+
+	blob, ot := readOverlayBlob(tmpFile.Name())
+	if ot != overlayEncrypted {
+		t.Fatalf("expected overlayEncrypted, got %d", ot)
+	}
+	if !bytes.Equal(blob, encBlob) {
+		t.Error("blob content mismatch")
+	}
+}
+
+func TestReadOverlayBlob_NoOverlay(t *testing.T) {
+	tmpFile, err := os.CreateTemp("", "totp_test_*.bin")
+	if err != nil {
+		t.Fatalf("create temp: %v", err)
+	}
+	defer os.Remove(tmpFile.Name())
+	tmpFile.Write([]byte("PLAIN_FILE"))
+	tmpFile.Close()
+
+	_, ot := readOverlayBlob(tmpFile.Name())
+	if ot != overlayNone {
+		t.Fatalf("expected overlayNone, got %d", ot)
+	}
+}
+
+// ------------------------------------------------------------
+// readKeysFromFile (legacy plaintext)
 // ------------------------------------------------------------
 
 func TestReadKeysFromFile_ValidOverlay(t *testing.T) {
@@ -262,5 +348,147 @@ func TestRgb(t *testing.T) {
 		if got != tt.expected {
 			t.Errorf("rgb(%d,%d,%d) = 0x%06X, want 0x%06X", tt.r, tt.g, tt.b, got, tt.expected)
 		}
+	}
+}
+
+// ------------------------------------------------------------
+// PBKDF2
+// ------------------------------------------------------------
+
+func TestPBKDF2_KnownVector(t *testing.T) {
+	// RFC 6070 test vector 1: PBKDF2-HMAC-SHA256
+	// password = "password", salt = "salt", iterations = 1, keyLen = 32
+	password := []byte("password")
+	salt := []byte("salt")
+	dk := pbkdf2SHA256(password, salt, 1, 32)
+	if len(dk) != 32 {
+		t.Fatalf("expected 32-byte key, got %d", len(dk))
+	}
+	// Verify against manually computed value:
+	// For PBKDF2-HMAC-SHA256 with 1 iteration, result = HMAC-SHA256(password, salt || 0x00000001)
+	mac := hmac.New(sha256.New, password)
+	mac.Write(salt)
+	mac.Write([]byte{0, 0, 0, 1})
+	expected := mac.Sum(nil)
+	if !bytes.Equal(dk, expected) {
+		t.Errorf("PBKDF2 with 1 iteration mismatch\ngot:    %x\nexpect: %x", dk, expected)
+	}
+}
+
+func TestPBKDF2_DeterministicOutput(t *testing.T) {
+	password := []byte("test-passphrase")
+	salt := []byte("fixed-salt-1234!")
+	dk1 := pbkdf2SHA256(password, salt, 1000, 32)
+	dk2 := pbkdf2SHA256(password, salt, 1000, 32)
+	if !bytes.Equal(dk1, dk2) {
+		t.Error("PBKDF2 not deterministic with same inputs")
+	}
+}
+
+func TestPBKDF2_DifferentPasswords(t *testing.T) {
+	salt := []byte("same-salt")
+	dk1 := pbkdf2SHA256([]byte("password1"), salt, 100, 32)
+	dk2 := pbkdf2SHA256([]byte("password2"), salt, 100, 32)
+	if bytes.Equal(dk1, dk2) {
+		t.Error("different passwords produced same key")
+	}
+}
+
+func TestPBKDF2_DifferentSalts(t *testing.T) {
+	password := []byte("same-password")
+	dk1 := pbkdf2SHA256(password, []byte("salt-a"), 100, 32)
+	dk2 := pbkdf2SHA256(password, []byte("salt-b"), 100, 32)
+	if bytes.Equal(dk1, dk2) {
+		t.Error("different salts produced same key")
+	}
+}
+
+// ------------------------------------------------------------
+// encryptKeys / decryptKeys
+// ------------------------------------------------------------
+
+func TestEncryptDecrypt_RoundTrip(t *testing.T) {
+	original := []TOTPKey{
+		{Name: "Work", Secret: "JBSWY3DPEHPK3PXP"},
+		{Name: "Personal", Secret: "MFRA"},
+	}
+	blob, err := encryptKeys(original, "my-passphrase")
+	if err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+	if len(blob) < pbkdf2SaltLen+gcmNonceLen {
+		t.Fatalf("blob too short: %d bytes", len(blob))
+	}
+
+	result, err := decryptKeys(blob, "my-passphrase")
+	if err != nil {
+		t.Fatalf("decrypt: %v", err)
+	}
+	if len(result) != 2 {
+		t.Fatalf("expected 2 keys, got %d", len(result))
+	}
+	if result[0].Name != "Work" || result[0].Secret != "JBSWY3DPEHPK3PXP" {
+		t.Errorf("key 0 mismatch: %+v", result[0])
+	}
+	if result[1].Name != "Personal" || result[1].Secret != "MFRA" {
+		t.Errorf("key 1 mismatch: %+v", result[1])
+	}
+}
+
+func TestEncryptDecrypt_EmptyKeys(t *testing.T) {
+	original := []TOTPKey{}
+	blob, err := encryptKeys(original, "pass")
+	if err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+	result, err := decryptKeys(blob, "pass")
+	if err != nil {
+		t.Fatalf("decrypt: %v", err)
+	}
+	if len(result) != 0 {
+		t.Errorf("expected 0 keys, got %d", len(result))
+	}
+}
+
+func TestDecrypt_WrongPassphrase(t *testing.T) {
+	original := []TOTPKey{{Name: "Test", Secret: "JBSWY3DPEHPK3PXP"}}
+	blob, err := encryptKeys(original, "correct-pass")
+	if err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+	_, err = decryptKeys(blob, "wrong-pass")
+	if err == nil {
+		t.Error("expected error for wrong passphrase, got nil")
+	}
+}
+
+func TestDecrypt_CorruptedBlob(t *testing.T) {
+	original := []TOTPKey{{Name: "Test", Secret: "JBSWY3DPEHPK3PXP"}}
+	blob, err := encryptKeys(original, "pass")
+	if err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+	// Corrupt a byte in the ciphertext
+	blob[len(blob)-1] ^= 0xFF
+	_, err = decryptKeys(blob, "pass")
+	if err == nil {
+		t.Error("expected error for corrupted blob, got nil")
+	}
+}
+
+func TestDecrypt_TooShort(t *testing.T) {
+	_, err := decryptKeys([]byte("short"), "pass")
+	if err == nil {
+		t.Error("expected error for too-short blob, got nil")
+	}
+}
+
+func TestEncrypt_DifferentBlobsEachTime(t *testing.T) {
+	keys := []TOTPKey{{Name: "Test", Secret: "JBSWY3DPEHPK3PXP"}}
+	blob1, _ := encryptKeys(keys, "pass")
+	blob2, _ := encryptKeys(keys, "pass")
+	// Random salt + nonce means blobs differ each time
+	if bytes.Equal(blob1, blob2) {
+		t.Error("two encryptions produced identical blobs (salt/nonce reuse)")
 	}
 }

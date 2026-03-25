@@ -27,7 +27,7 @@ jobs:
         run: go test -v ./...
 
       - name: Build
-        run: go build -ldflags="-H windowsgui -s -w" -o totp.exe
+        run: go build -ldflags="-H windowsgui -s -w" -o "Portable TOTP.exe"
 
       - name: Lint
         uses: golangci/golangci-lint-action@v6

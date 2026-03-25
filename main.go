@@ -1,12 +1,17 @@
 package main
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base32"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -26,6 +31,115 @@ type TOTPKey struct {
 }
 
 var overlayMagic = []byte("TOTPKEYS")
+var encryptedMagic = []byte("ENCRKEYS")
+
+const sentinelValue = "TOTP_OK"
+
+// encryptedPayload wraps keys with a sentinel for passphrase verification.
+type encryptedPayload struct {
+	Sentinel string    `json:"sentinel"`
+	Keys     []TOTPKey `json:"keys"`
+}
+
+// ------------------------------------------------------------
+// Crypto — PBKDF2-SHA256 + AES-256-GCM
+// ------------------------------------------------------------
+
+const pbkdf2Iterations = 100000
+const pbkdf2SaltLen = 16
+const aesKeyLen = 32
+const gcmNonceLen = 12
+
+// pbkdf2SHA256 derives a key from password and salt using HMAC-SHA256.
+// Implements RFC 2898 PBKDF2 with no external dependencies.
+func pbkdf2SHA256(password, salt []byte, iterations, keyLen int) []byte {
+	numBlocks := (keyLen + sha256.Size - 1) / sha256.Size
+	dk := make([]byte, 0, numBlocks*sha256.Size)
+	for block := 1; block <= numBlocks; block++ {
+		// U1 = PRF(password, salt || INT_32_BE(block))
+		mac := hmac.New(sha256.New, password)
+		mac.Write(salt)
+		blockBuf := make([]byte, 4)
+		binary.BigEndian.PutUint32(blockBuf, uint32(block))
+		mac.Write(blockBuf)
+		u := mac.Sum(nil)
+		result := make([]byte, len(u))
+		copy(result, u)
+		for i := 1; i < iterations; i++ {
+			mac.Reset()
+			mac.Write(u)
+			u = mac.Sum(nil)
+			for j := range result {
+				result[j] ^= u[j]
+			}
+		}
+		dk = append(dk, result...)
+	}
+	return dk[:keyLen]
+}
+
+func encryptKeys(keys []TOTPKey, passphrase string) ([]byte, error) {
+	payload := encryptedPayload{Sentinel: sentinelValue, Keys: keys}
+	jsonData, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal payload: %w", err)
+	}
+	salt := make([]byte, pbkdf2SaltLen)
+	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
+		return nil, fmt.Errorf("generate salt: %w", err)
+	}
+	key := pbkdf2SHA256([]byte(passphrase), salt, pbkdf2Iterations, aesKeyLen)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("aes cipher: %w", err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, fmt.Errorf("gcm: %w", err)
+	}
+	nonce := make([]byte, gcmNonceLen)
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return nil, fmt.Errorf("generate nonce: %w", err)
+	}
+	ciphertext := gcm.Seal(nil, nonce, jsonData, nil)
+	// blob = salt(16) + nonce(12) + ciphertext(variable)
+	blob := make([]byte, 0, pbkdf2SaltLen+gcmNonceLen+len(ciphertext))
+	blob = append(blob, salt...)
+	blob = append(blob, nonce...)
+	blob = append(blob, ciphertext...)
+	return blob, nil
+}
+
+func decryptKeys(blob []byte, passphrase string) ([]TOTPKey, error) {
+	minLen := pbkdf2SaltLen + gcmNonceLen + aes.BlockSize // at least salt+nonce+tag
+	if len(blob) < minLen {
+		return nil, fmt.Errorf("encrypted data too short")
+	}
+	salt := blob[:pbkdf2SaltLen]
+	nonce := blob[pbkdf2SaltLen : pbkdf2SaltLen+gcmNonceLen]
+	ciphertext := blob[pbkdf2SaltLen+gcmNonceLen:]
+	key := pbkdf2SHA256([]byte(passphrase), salt, pbkdf2Iterations, aesKeyLen)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("aes cipher: %w", err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, fmt.Errorf("gcm: %w", err)
+	}
+	plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
+	if err != nil {
+		return nil, fmt.Errorf("wrong passphrase or corrupted data")
+	}
+	var payload encryptedPayload
+	if err := json.Unmarshal(plaintext, &payload); err != nil {
+		return nil, fmt.Errorf("unmarshal payload: %w", err)
+	}
+	if payload.Sentinel != sentinelValue {
+		return nil, fmt.Errorf("wrong passphrase or corrupted data")
+	}
+	return payload.Keys, nil
+}
 
 // ------------------------------------------------------------
 // Theme System
@@ -255,25 +369,48 @@ func swapScriptPath() string {
 // PE Overlay I/O
 // ------------------------------------------------------------
 
-func readKeysFromFile(path string) []TOTPKey {
+// overlayType indicates what kind of overlay was found.
+type overlayType int
+
+const (
+	overlayNone      overlayType = iota
+	overlayPlaintext             // legacy TOTPKEYS magic — unencrypted JSON
+	overlayEncrypted             // ENCRKEYS magic — encrypted blob
+)
+
+// readOverlayBlob reads the raw overlay payload and its type from a file.
+func readOverlayBlob(path string) ([]byte, overlayType) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil
+		return nil, overlayNone
 	}
 	if len(data) < 12 {
-		return nil
+		return nil, overlayNone
 	}
 	footer := data[len(data)-12:]
-	if string(footer[4:]) != string(overlayMagic) {
+	magic := footer[4:]
+	blobLen := binary.LittleEndian.Uint32(footer[:4])
+	if int(blobLen) > len(data)-12 {
+		return nil, overlayNone
+	}
+	blob := data[len(data)-12-int(blobLen) : len(data)-12]
+	if string(magic) == string(encryptedMagic) {
+		return blob, overlayEncrypted
+	}
+	if string(magic) == string(overlayMagic) {
+		return blob, overlayPlaintext
+	}
+	return nil, overlayNone
+}
+
+// readKeysFromFile reads plaintext (legacy) keys from a file overlay.
+func readKeysFromFile(path string) []TOTPKey {
+	blob, ot := readOverlayBlob(path)
+	if ot != overlayPlaintext || blob == nil {
 		return nil
 	}
-	jsonLen := binary.LittleEndian.Uint32(footer[:4])
-	if int(jsonLen) > len(data)-12 {
-		return nil
-	}
-	jsonData := data[len(data)-12-int(jsonLen) : len(data)-12]
 	var result []TOTPKey
-	if err := json.Unmarshal(jsonData, &result); err != nil {
+	if err := json.Unmarshal(blob, &result); err != nil {
 		return nil
 	}
 	return result
@@ -297,10 +434,11 @@ func stripOverlay(data []byte) []byte {
 		return data
 	}
 	footer := data[len(data)-12:]
-	if string(footer[4:]) == string(overlayMagic) {
-		jsonLen := binary.LittleEndian.Uint32(footer[:4])
-		if int(jsonLen) <= len(data)-12 {
-			return data[:len(data)-12-int(jsonLen)]
+	magic := footer[4:]
+	if string(magic) == string(overlayMagic) || string(magic) == string(encryptedMagic) {
+		blobLen := binary.LittleEndian.Uint32(footer[:4])
+		if int(blobLen) <= len(data)-12 {
+			return data[:len(data)-12-int(blobLen)]
 		}
 	}
 	return data
@@ -315,17 +453,30 @@ func writeKeysToOverlay(k []TOTPKey) error {
 		return fmt.Errorf("read exe: %w", err)
 	}
 	cleanData := stripOverlay(data)
-	jsonData, err := json.Marshal(k)
-	if err != nil {
-		return fmt.Errorf("marshal keys: %w", err)
+
+	var payload []byte
+	var magic []byte
+	if passphrase != "" {
+		payload, err = encryptKeys(k, passphrase)
+		if err != nil {
+			return fmt.Errorf("encrypt: %w", err)
+		}
+		magic = encryptedMagic
+	} else {
+		payload, err = json.Marshal(k)
+		if err != nil {
+			return fmt.Errorf("marshal keys: %w", err)
+		}
+		magic = overlayMagic
 	}
+
 	lenBuf := make([]byte, 4)
-	binary.LittleEndian.PutUint32(lenBuf, uint32(len(jsonData)))
-	newData := make([]byte, 0, len(cleanData)+len(jsonData)+12)
+	binary.LittleEndian.PutUint32(lenBuf, uint32(len(payload)))
+	newData := make([]byte, 0, len(cleanData)+len(payload)+12)
 	newData = append(newData, cleanData...)
-	newData = append(newData, jsonData...)
+	newData = append(newData, payload...)
 	newData = append(newData, lenBuf...)
-	newData = append(newData, overlayMagic...)
+	newData = append(newData, magic...)
 	tmpPath := tempFilePath()
 	if err := os.WriteFile(tmpPath, newData, 0755); err != nil {
 		return fmt.Errorf("write temp: %w", err)
@@ -443,6 +594,7 @@ const (
 	cbnSelChange    = 1
 
 	esAutoHScroll = 0x0080
+	esPassword    = 0x0020
 
 	mbOK           = 0x00000000
 	mbYesNo        = 0x00000004
@@ -627,6 +779,7 @@ var (
 	dlgAccepted      bool
 	dlgClassReged    bool
 	appHInstance     uintptr
+	passphrase       string // held in memory for encrypt/decrypt
 )
 
 // ------------------------------------------------------------
@@ -731,7 +884,7 @@ func drawSeparator(hdc uintptr, y, left, right int32, color uintptr) {
 }
 
 func drawOwnerButton(dis *drawItemStruct) {
-	isPrimary := dis.ctlID == idBtnAdd || dis.ctlID == idBtnOK
+	isPrimary := dis.ctlID == idBtnAdd || dis.ctlID == idBtnOK || dis.ctlID == idPassOK
 	isPressed := dis.itemState&odsSelected != 0
 
 	var bgColor, txtColor uintptr
@@ -779,11 +932,6 @@ func wndProc(hwnd syscall.Handle, message uint32, wParam, lParam uintptr) uintpt
 	switch message {
 	case wmCreate:
 		hWndMain = uintptr(hwnd)
-
-		hFontCode = createFont(-40, 700, "Consolas")
-		hFontLabel = createFont(-14, 400, "Segoe UI")
-		hFontLabelBold = createFont(-14, 700, "Segoe UI")
-		hFontSmall = createFont(-13, 400, "Segoe UI")
 
 		comboClass, _ := syscall.UTF16PtrFromString("ComboBox")
 		hWndCombo, _, _ = pCreateWindowExW.Call(0,
@@ -1203,6 +1351,260 @@ func removeSelectedKey(parent uintptr) {
 }
 
 // ------------------------------------------------------------
+// Passphrase Dialog
+// ------------------------------------------------------------
+
+var (
+	passDlgHwnd       uintptr
+	passDlgEditPass   uintptr
+	passDlgEditConf   uintptr
+	passDlgLblAttempt uintptr
+	passDlgDone       bool
+	passDlgAccepted   bool
+	passDlgSetMode    bool // true = set new passphrase (with confirm), false = enter existing
+	passDlgResult     string
+	passDlgClassReged bool
+)
+
+const (
+	idPassEdit    = 300
+	idPassConfirm = 301
+	idPassOK      = 302
+	idPassCancel  = 303
+)
+
+func passDlgWndProc(hwnd syscall.Handle, message uint32, wParam, lParam uintptr) uintptr {
+	switch message {
+	case wmCreate:
+		passDlgHwnd = uintptr(hwnd)
+		setDarkTitleBar(uintptr(hwnd), isDark)
+		pSendMessageW.Call(uintptr(hwnd), wmSetIcon, iconSmall, appIconSm)
+		pSendMessageW.Call(uintptr(hwnd), wmSetIcon, iconBig, appIcon)
+
+		staticClass, _ := syscall.UTF16PtrFromString("Static")
+		editClass, _ := syscall.UTF16PtrFromString("Edit")
+		btnClass, _ := syscall.UTF16PtrFromString("Button")
+
+		passLabel, _ := syscall.UTF16PtrFromString("Passphrase:")
+		h, _, _ := pCreateWindowExW.Call(0,
+			uintptr(unsafe.Pointer(staticClass)), uintptr(unsafe.Pointer(passLabel)),
+			uintptr(uint32(wsChild|wsVisible)),
+			16, 20, 90, 20,
+			uintptr(hwnd), 0, appHInstance, 0)
+		setControlFont(h, hFontLabelBold)
+
+		passDlgEditPass, _, _ = pCreateWindowExW.Call(0,
+			uintptr(unsafe.Pointer(editClass)), 0,
+			uintptr(uint32(wsChild|wsVisible|wsTabStop|esAutoHScroll|wsBorder|esPassword)),
+			110, 17, 270, 26,
+			uintptr(hwnd), idPassEdit, appHInstance, 0)
+		setControlFont(passDlgEditPass, hFontLabel)
+		setControlTheme(passDlgEditPass, isDark)
+
+		btnY := 58
+		if passDlgSetMode {
+			confLabel, _ := syscall.UTF16PtrFromString("Confirm:")
+			h2, _, _ := pCreateWindowExW.Call(0,
+				uintptr(unsafe.Pointer(staticClass)), uintptr(unsafe.Pointer(confLabel)),
+				uintptr(uint32(wsChild|wsVisible)),
+				16, 58, 90, 20,
+				uintptr(hwnd), 0, appHInstance, 0)
+			setControlFont(h2, hFontLabelBold)
+
+			passDlgEditConf, _, _ = pCreateWindowExW.Call(0,
+				uintptr(unsafe.Pointer(editClass)), 0,
+				uintptr(uint32(wsChild|wsVisible|wsTabStop|esAutoHScroll|wsBorder|esPassword)),
+				110, 55, 270, 26,
+				uintptr(hwnd), idPassConfirm, appHInstance, 0)
+			setControlFont(passDlgEditConf, hFontLabel)
+			setControlTheme(passDlgEditConf, isDark)
+			btnY = 96
+		} else {
+			passDlgEditConf = 0
+			// Attempt label (updated externally before showing)
+			passDlgLblAttempt, _, _ = pCreateWindowExW.Call(0,
+				uintptr(unsafe.Pointer(staticClass)), 0,
+				uintptr(uint32(wsChild|wsVisible)),
+				16, 50, 200, 20,
+				uintptr(hwnd), 0, appHInstance, 0)
+			setControlFont(passDlgLblAttempt, hFontSmall)
+		}
+
+		okText, _ := syscall.UTF16PtrFromString("OK")
+		pCreateWindowExW.Call(0,
+			uintptr(unsafe.Pointer(btnClass)), uintptr(unsafe.Pointer(okText)),
+			uintptr(uint32(wsChild|wsVisible|wsTabStop|bsOwnerDraw)),
+			176, uintptr(btnY), 100, 32,
+			uintptr(hwnd), idPassOK, appHInstance, 0)
+
+		cancelText, _ := syscall.UTF16PtrFromString("Cancel")
+		pCreateWindowExW.Call(0,
+			uintptr(unsafe.Pointer(btnClass)), uintptr(unsafe.Pointer(cancelText)),
+			uintptr(uint32(wsChild|wsVisible|wsTabStop|bsOwnerDraw)),
+			286, uintptr(btnY), 100, 32,
+			uintptr(hwnd), idPassCancel, appHInstance, 0)
+
+		pSetFocus.Call(passDlgEditPass)
+		return 0
+
+	case wmEraseBkgnd:
+		return handleEraseBkgnd(uintptr(hwnd), wParam)
+
+	case wmCtlColorStatic:
+		pSetTextColor.Call(wParam, currentTheme.labelText)
+		pSetBkColor.Call(wParam, currentTheme.windowBg)
+		return hBrushWindowBg
+
+	case wmCtlColorEdit:
+		pSetTextColor.Call(wParam, currentTheme.editText)
+		pSetBkColor.Call(wParam, currentTheme.editBg)
+		return hBrushEditBg
+
+	case wmDrawItem:
+		dis := (*drawItemStruct)(unsafe.Pointer(lParam))
+		drawOwnerButton(dis)
+		return 1
+
+	case wmCommand:
+		controlID := loWord(wParam)
+		switch controlID {
+		case 1: // IDOK — Enter key via IsDialogMessageW
+			pSendMessageW.Call(uintptr(hwnd), wmCommand, idPassOK, 0)
+			return 0
+		case idPassOK:
+			p := getWindowText(passDlgEditPass)
+			if len(p) == 0 {
+				messageBox(uintptr(hwnd), "Passphrase cannot be empty.", "Error", mbOK|mbIconError)
+				return 0
+			}
+			if passDlgSetMode {
+				c := getWindowText(passDlgEditConf)
+				if p != c {
+					messageBox(uintptr(hwnd), "Passphrases do not match.", "Error", mbOK|mbIconError)
+					setWindowText(passDlgEditConf, "")
+					pSetFocus.Call(passDlgEditConf)
+					return 0
+				}
+			}
+			passDlgResult = p
+			passDlgAccepted = true
+			passDlgDone = true
+			pDestroyWindow.Call(uintptr(hwnd))
+
+		case idPassCancel:
+			passDlgResult = ""
+			passDlgAccepted = false
+			passDlgDone = true
+			pDestroyWindow.Call(uintptr(hwnd))
+		}
+		return 0
+
+	case wmClose:
+		passDlgResult = ""
+		passDlgAccepted = false
+		passDlgDone = true
+		pDestroyWindow.Call(uintptr(hwnd))
+		return 0
+
+	case wmDestroy:
+		passDlgHwnd = 0
+		return 0
+	}
+
+	ret, _, _ := pDefWindowProcW.Call(uintptr(hwnd), uintptr(message), wParam, lParam)
+	return uintptr(ret)
+}
+
+var passDlgCallback = syscall.NewCallback(passDlgWndProc)
+
+func registerPassDlgClass() {
+	if passDlgClassReged {
+		return
+	}
+	passDlgClassReged = true
+	hCursor, _, _ := pLoadCursorW.Call(0, idcArrow)
+	className, _ := syscall.UTF16PtrFromString("TOTPPassDlg")
+	wc := wndClassExW{
+		cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+		style:         csHRedraw | csVRedraw,
+		lpfnWndProc:   passDlgCallback,
+		hInstance:     syscall.Handle(appHInstance),
+		hIcon:         syscall.Handle(appIcon),
+		hCursor:       syscall.Handle(hCursor),
+		hbrBackground: syscall.Handle(colorWindow + 1),
+		lpszClassName: className,
+		hIconSm:       syscall.Handle(appIconSm),
+	}
+	pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+}
+
+// showPassphraseDialog shows a modal passphrase dialog.
+// setMode=true shows confirm field for setting a new passphrase.
+// setMode=false shows a single field for entering an existing passphrase.
+// attemptText is shown in enter mode (e.g., "Attempt 1 of 3").
+// Returns the passphrase and true if accepted, or "" and false if cancelled.
+func showPassphraseDialog(parent uintptr, setMode bool, attemptText string) (string, bool) {
+	registerPassDlgClass()
+	if parent != 0 {
+		pEnableWindow.Call(parent, 0)
+	}
+	passDlgDone = false
+	passDlgAccepted = false
+	passDlgResult = ""
+	passDlgSetMode = setMode
+
+	screenW, _, _ := pGetSystemMetrics.Call(smCxScreen)
+	screenH, _, _ := pGetSystemMetrics.Call(smCyScreen)
+	dlgW := 420
+	dlgH := 140
+	if setMode {
+		dlgH = 180
+	}
+	posX := (int(screenW) - dlgW) / 2
+	posY := (int(screenH) - dlgH) / 2
+
+	title := "Enter Passphrase"
+	if setMode {
+		title = "Set Passphrase"
+	}
+	className, _ := syscall.UTF16PtrFromString("TOTPPassDlg")
+	titleStr, _ := syscall.UTF16PtrFromString(title)
+	pCreateWindowExW.Call(0,
+		uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(titleStr)),
+		uintptr(uint32(wsCaption|wsSysMenu|wsVisible|wsClipChildren)),
+		uintptr(posX), uintptr(posY), uintptr(dlgW), uintptr(dlgH),
+		parent, 0, appHInstance, 0)
+
+	// Set attempt text after window is created
+	if !setMode && passDlgLblAttempt != 0 && attemptText != "" {
+		setWindowText(passDlgLblAttempt, attemptText)
+	}
+
+	var m msg
+	for !passDlgDone {
+		ret, _, _ := pGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+		if ret == 0 {
+			pPostQuitMessage.Call(uintptr(m.wParam))
+			break
+		}
+		if passDlgHwnd != 0 {
+			isDlg, _, _ := pIsDialogMessageW.Call(passDlgHwnd, uintptr(unsafe.Pointer(&m)))
+			if isDlg != 0 {
+				continue
+			}
+		}
+		pTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+		pDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+	}
+
+	if parent != 0 {
+		pEnableWindow.Call(parent, 1)
+		pSetFocus.Call(parent)
+	}
+	return passDlgResult, passDlgAccepted
+}
+
+// ------------------------------------------------------------
 // Main
 // ------------------------------------------------------------
 
@@ -1221,15 +1623,7 @@ func main() {
 		os.Remove(exePath + ".old")
 	}
 
-	keys = loadKeys()
-	if keys == nil {
-		keys = []TOTPKey{}
-	}
-	if len(keys) > 0 {
-		selectedIndex = 0
-	}
-
-	// Detect Windows theme and initialize
+	// Detect Windows theme and initialize (needed before any dialog)
 	isDark = isWindowsDarkMode()
 	if isDark {
 		currentTheme = &darkTheme
@@ -1252,6 +1646,82 @@ func main() {
 	hCursor, _, _ := pLoadCursorW.Call(0, idcArrow)
 	appIcon, _, _ = pLoadImageW.Call(hInstance, uintptr(1), 1, 0, 0, 0x00000040)
 	appIconSm, _, _ = pLoadImageW.Call(hInstance, uintptr(1), 1, 16, 16, 0)
+
+	// Create fonts early (needed for passphrase dialog)
+	hFontCode = createFont(-40, 700, "Consolas")
+	hFontLabel = createFont(-14, 400, "Segoe UI")
+	hFontLabelBold = createFont(-14, 700, "Segoe UI")
+	hFontSmall = createFont(-13, 400, "Segoe UI")
+
+	// --- Passphrase-protected key loading ---
+	keys = []TOTPKey{}
+	if exePath != "" {
+		// Check temp file first, then exe
+		overlayPath := exePath
+		tmpPath := tempFilePath()
+		if _, err := os.Stat(tmpPath); err == nil {
+			overlayPath = tmpPath
+		}
+		blob, ot := readOverlayBlob(overlayPath)
+		switch ot {
+		case overlayEncrypted:
+			// Existing encrypted overlay — prompt for passphrase (up to 3 attempts)
+			decrypted := false
+			for attempt := 1; attempt <= 3; attempt++ {
+				p, ok := showPassphraseDialog(0, false, fmt.Sprintf("Attempt %d of 3", attempt))
+				if !ok {
+					return // user cancelled
+				}
+				k, decErr := decryptKeys(blob, p)
+				if decErr != nil {
+					if attempt < 3 {
+						messageBox(0, "Wrong passphrase. Please try again.", "Error", mbOK|mbIconError)
+					}
+					continue
+				}
+				keys = k
+				passphrase = p
+				decrypted = true
+				break
+			}
+			if !decrypted {
+				messageBox(0, "Too many failed attempts. Exiting.", "Error", mbOK|mbIconError)
+				return
+			}
+
+		case overlayPlaintext:
+			// Legacy unencrypted keys — load and migrate to encrypted format
+			var legacyKeys []TOTPKey
+			if err := json.Unmarshal(blob, &legacyKeys); err == nil {
+				keys = legacyKeys
+			}
+			p, ok := showPassphraseDialog(0, true, "")
+			if !ok {
+				return // user cancelled
+			}
+			passphrase = p
+			if err := writeKeysToOverlay(keys); err != nil {
+				messageBox(0, fmt.Sprintf("Failed to encrypt keys: %s", err.Error()),
+					"Error", mbOK|mbIconError)
+			}
+
+		case overlayNone:
+			// First run — no overlay at all. Prompt to set passphrase.
+			p, ok := showPassphraseDialog(0, true, "")
+			if !ok {
+				return // user cancelled
+			}
+			passphrase = p
+			// Save encrypted empty payload with sentinel
+			if err := writeKeysToOverlay(keys); err != nil {
+				messageBox(0, fmt.Sprintf("Failed to save: %s", err.Error()),
+					"Error", mbOK|mbIconError)
+			}
+		}
+	}
+	if len(keys) > 0 {
+		selectedIndex = 0
+	}
 
 	className, _ := syscall.UTF16PtrFromString("SharedTOTP")
 	wc := wndClassExW{

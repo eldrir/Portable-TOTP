@@ -1,5 +1,5 @@
 # Built binary
-totp.exe
+Portable TOTP.exe
 *.exe.old
 
 # Self-modification temp files

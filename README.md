@@ -33,14 +33,14 @@ Since Windows locks running executables, key changes are saved to a hidden temp 
 go-winres make
 
 # Build the executable
-go build -ldflags="-H windowsgui -s -w" -o totp.exe
+go build -ldflags="-H windowsgui -s -w" -o "Portable TOTP.exe"
 ```
 
 The `-H windowsgui` flag hides the console window. `-s -w` strips debug info for a smaller binary.
 
 ## Usage
 
-1. Run `totp.exe` — the window appears in the bottom-right corner, always on top
+1. Run `Portable TOTP.exe` — the window appears in the bottom-right corner, always on top
 2. Click **+ Add** to store a new TOTP secret (name + base32 key)
 3. Select a key from the dropdown to see its current code
 4. Codes refresh automatically every 30 seconds with a color-coded countdown
