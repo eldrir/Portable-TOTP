@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- Passphrase-based encryption for stored TOTP keys (AES-256-GCM + PBKDF2-SHA256)
+- First-run passphrase setup dialog (with confirmation field)
+- Passphrase verification on subsequent launches (3 attempts, then exit)
+- Encrypted sentinel in overlay verifies passphrase correctness
+- New overlay format with `ENCRKEYS` magic (backward-compatible: auto-migrates legacy `TOTPKEYS` format)
+- README with project purpose, build instructions, and usage guide
+- Unit tests for TOTP engine, secret validation, PE overlay, encryption, and color helpers
+- golangci-lint configuration (.golangci.yml)
+- GitHub Actions CI pipeline (vet, test, build, lint on Windows runner)
+- .gitignore covering binaries, temp files, and context
+
 ## [1.1.0] - 2026-03-25
 
 ### Added
