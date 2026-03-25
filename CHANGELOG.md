@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- README with project purpose, build instructions, and usage guide
+- Unit tests for TOTP engine, secret validation, PE overlay, and color helpers
+- golangci-lint configuration (.golangci.yml)
+- GitHub Actions CI pipeline (vet, test, build, lint on Windows runner)
+- .gitignore covering binaries, temp files, and context
+
 ## [1.1.0] - 2026-03-25
 
 ### Added

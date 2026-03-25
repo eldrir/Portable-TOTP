@@ -1,0 +1,16 @@
+# Built binary
+totp.exe
+*.exe.old
+
+# Self-modification temp files
+~$*
+
+# go-winres generated
+rsrc_windows_*.syso
+
+# Windows
+Thumbs.db
+
+# Environment / secrets
+.env
+.env.*
