@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [v1.2.0] - 2026-05-19
 
 ### Added
 - Copy button: small icon button (Segoe MDL2 Assets glyph) next to TOTP code for one-click clipboard copy
